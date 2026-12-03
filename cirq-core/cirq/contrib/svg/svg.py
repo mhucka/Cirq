@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Iterable
-from typing import cast, TYPE_CHECKING
+from typing import cast, NamedTuple, TYPE_CHECKING
 
 import matplotlib.font_manager
 import matplotlib.textpath
@@ -30,6 +30,12 @@ def _strip_virtual_tags(text: str) -> str:
 # Half-spacing between paired strokes of a doubled line; paired with
 # stroke-width="1" this leaves a 2 px gap so the two lines stay visually distinct.
 DOUBLED_LINE_OFFSET = 1.5
+_METER_REF_BOX_SIZE = 40.0
+_METER_KEY_FONTSIZE = 10
+# Match plain ('M') and non-whitespace keyed ("M('key')") measurement labels.
+# Use \A/\Z instead of ^/$ so trailing newlines are rejected, and leave
+# annotated variants (!M, ?M, M(''), M(X), M[tag]) as boxed text.
+_MEASUREMENT_RE = re.compile(r"\AM(?:\('(.*\S.*)'\))?\Z")
 
 
 def fixup_text(text: str) -> str:
@@ -80,11 +86,11 @@ def _controlled_x_targets(tdd: cirq.TextDiagramDrawer) -> set[tuple[float, float
     return targets
 
 
-def _get_text_width(t: str) -> float:
+def _get_text_width(t: str, fontsize: int = 14) -> float:
     t = fixup_text(t)
     if t == '':  # in case of an empty moment or virtual-tag-only entry
         return EMPTY_MOMENT_COLWIDTH
-    tp = matplotlib.textpath.TextPath((0, 0), t, size=14, prop=FONT)
+    tp = matplotlib.textpath.TextPath((0, 0), t, size=fontsize, prop=FONT)
     bb = tp.get_extents()
     return bb.width + 10
 
@@ -133,6 +139,43 @@ def _rect(
     )
 
 
+class _MeterStyle(NamedTuple):
+    scale: float
+    key_fontsize: int
+
+
+def _meter_style(ref_boxwidth: float, ref_boxheight: float) -> _MeterStyle:
+    """Compute uniform meter icon scale and clamped key label font size."""
+    scale = min(ref_boxwidth, ref_boxheight) / _METER_REF_BOX_SIZE
+    return _MeterStyle(scale=scale, key_fontsize=max(1, round(_METER_KEY_FONTSIZE * scale)))
+
+
+def _meter(x: float, y: float, scale: float = 1.0, strokewidth: float = 1) -> str:
+    """Draw an SVG meter symbol (arc and needle) relative to center (x, y).
+
+    Coordinates are calibrated to a 40x40 gate box at `scale=1.0` and scale
+    proportionally for other box sizes.
+    """
+    r = 16 * scale
+    return (
+        f'<path d="M {x - 14 * scale} {y - 1 * scale} A {r} {r} 0 0 1 {x + 14 * scale} '
+        f'{y - 1 * scale} M {x} {y + 7 * scale} L {x + 12 * scale} {y - 12 * scale}" '
+        f'fill="none" stroke="black" stroke-width="{strokewidth}" />'
+    )
+
+
+def _render_measurement(x: float, y: float, key: str | None, style: _MeterStyle) -> list[str]:
+    """Render a meter icon and optional key label centered in a gate box at (x, y)."""
+    if key is None:
+        return [_meter(x, y, style.scale)]
+    # Shift the meter upward and place the key below it so both fit within the
+    # 40x40 reference box (needle spans [-12, +7] relative to meter center).
+    return [
+        _meter(x, y - 3.5 * style.scale, style.scale),
+        _text(x, y + 12.5 * style.scale, key, fontsize=style.key_fontsize),
+    ]
+
+
 def _subtract_intervals(
     start: float, end: float, cutouts: Iterable[tuple[float, float]]
 ) -> list[tuple[float, float]]:
@@ -177,7 +220,7 @@ def _circled_plus(x: float, y: float, boxwidth: float, boxheight: float) -> tupl
 
 
 def _fit_horizontal(
-    tdd: cirq.TextDiagramDrawer, ref_boxwidth: float, col_padding: float
+    tdd: cirq.TextDiagramDrawer, ref_boxwidth: float, col_padding: float, key_fontsize: int
 ) -> tuple[list[float], list[float]]:
     """Figure out the horizontal spacing of columns to fit everything in.
 
@@ -189,7 +232,11 @@ def _fit_horizontal(
     max_xi = max(max_xi, max(cast(int, xi2) for _, _, xi2, _, _ in tdd.horizontal_lines))
     col_widths = [0.0] * (max_xi + 2)
     for (xi, _), v in tdd.entries.items():
-        tw = _get_text_width(v.text)
+        if xi != 0 and (m := _MEASUREMENT_RE.match(_strip_virtual_tags(v.text))):
+            key = m.group(1)
+            tw = ref_boxwidth if key is None else _get_text_width(key, fontsize=key_fontsize)
+        else:
+            tw = _get_text_width(v.text)
         if tw > col_widths[xi]:
             col_widths[xi] = max(ref_boxwidth, tw)
 
@@ -290,6 +337,7 @@ def _render_entries(
     yi_map: dict[float, int],
     ref_boxheight: float,
     col_padding: float,
+    meter_style: _MeterStyle,
 ) -> tuple[list[str], dict[int, list[tuple[float, float]]], dict[int, list[tuple[float, float]]]]:
     """Render diagram entries and collect per-row and per-column wire cutouts."""
     row_cutouts: defaultdict[int, list[tuple[float, float]]] = defaultdict(list)
@@ -305,8 +353,8 @@ def _render_entries(
         boxwidth = col_widths[xi] - tdd.horizontal_padding.get(xi, col_padding)
 
         # Pass-through symbols let wires cross underneath without clipping.
+        clean_text = _strip_virtual_tags(v.text)
         if xi != 0:
-            clean_text = _strip_virtual_tags(v.text)
             match clean_text:
                 case '@':
                     parts.append(f'<circle cx="{x}" cy="{y}" r="{ref_boxheight / 8}" />')
@@ -335,8 +383,11 @@ def _render_entries(
             continue
 
         parts.append(_rect(boxx, boxy, boxwidth, boxheight))
-        fontsize = 14 if len(v.text) > 1 and '\n' not in v.text else 18
-        parts.append(_text(x, y, v.text, fontsize=fontsize))
+        if m := _MEASUREMENT_RE.match(clean_text):
+            parts.extend(_render_measurement(x, y, m.group(1), meter_style))
+        else:
+            fontsize = 14 if len(v.text) > 1 and '\n' not in v.text else 18
+            parts.append(_text(x, y, v.text, fontsize=fontsize))
 
     return parts, row_cutouts, col_cutouts
 
@@ -348,11 +399,15 @@ def tdd_to_svg(
     col_padding: float = 20,
     row_padding: float = 10,
 ) -> str:
+    meter_style = _meter_style(ref_boxwidth, ref_boxheight)
     row_starts, row_heights, yi_map = _fit_vertical(
         tdd=tdd, ref_boxheight=ref_boxheight, row_padding=row_padding
     )
     col_starts, col_widths = _fit_horizontal(
-        tdd=tdd, ref_boxwidth=ref_boxwidth, col_padding=col_padding
+        tdd=tdd,
+        ref_boxwidth=ref_boxwidth,
+        col_padding=col_padding,
+        key_fontsize=meter_style.key_fontsize,
     )
 
     # Render entries first so wire segments can be clipped around transparent
@@ -366,6 +421,7 @@ def tdd_to_svg(
         yi_map=yi_map,
         ref_boxheight=ref_boxheight,
         col_padding=col_padding,
+        meter_style=meter_style,
     )
 
     svg_header = (

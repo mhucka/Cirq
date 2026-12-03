@@ -384,7 +384,9 @@ def test_svg_classical_controls_doubled_lines() -> None:
     assert float(m_bot[0]['y1']) - float(m_top[0]['y1']) > float(m_top[0]['stroke-width'])
     assert all(a['stroke-width'] == '1' for a in horiz)
 
-    x_cnot, x_meas, x_ctrl = cx, texts['M'][0], texts['^'][0]
+    [meas_rect] = [r for r in rects if float(r['y']) + box_half_h == y0]
+    x_meas = float(meas_rect['x']) + float(meas_rect['width']) / 2
+    x_cnot, x_ctrl = cx, texts['^'][0]
     assert [float(a['x1']) for a in vert] == [
         x_cnot,
         x_meas - offset,
@@ -399,13 +401,7 @@ def test_svg_classical_controls_doubled_lines() -> None:
         y1 + box_half_h,
         y1 + box_half_h,
     ]
-    assert [float(a['y2']) for a in vert] == [
-        y1 - r,
-        ym,
-        ym,
-        ym - box_half_h,
-        ym - box_half_h,
-    ]
+    assert [float(a['y2']) for a in vert] == [y1 - r, ym, ym, ym - box_half_h, ym - box_half_h]
     assert [a['stroke-width'] for a in vert] == ['3', '1', '1', '1', '1']
 
 
@@ -468,3 +464,22 @@ def test_line_doubled_zero_length() -> None:
     svg = _line(5.0, 7.0, 5.0, 7.0, doubled=True)
     lines = ET.fromstring(f'<svg>{svg}</svg>').findall('line')
     assert len(lines) == 2
+
+
+def test_svg_measurement() -> None:
+    q0, q1 = cirq.LineQubit.range(2)
+    circuit = cirq.Circuit(
+        cirq.measure(q0), cirq.measure(q1, key='z'), cirq.measure(q0, invert_mask=(True,))
+    )
+    root = ET.fromstring(circuit_to_svg(circuit))
+    paths = [el.attrib for el in root.findall(f'{_SVG_NS}path')]
+    texts = {el.text.strip(): el.attrib for el in root.findall(f'{_SVG_NS}text') if el.text}
+
+    assert len(paths) == 2
+    assert all(
+        p['fill'] == 'none' and p['stroke'] == 'black' and p['stroke-width'] == '1' for p in paths
+    )
+    assert 'M' not in texts and "M('z')" not in texts
+    assert '!M' in texts
+    assert texts['z']['font-size'] == '10px'
+    assert float(texts['z']['y']) > float(texts['1:']['y'])
